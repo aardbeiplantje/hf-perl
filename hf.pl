@@ -16,6 +16,8 @@ my $target_dir     = $ARGV[2] // $ENV{MODELS_DIR} // Cwd::cwd();
 # Construct the Hugging Face standard resolve URL
 my $url = $repo_id_or_url;
 unless($url =~ m/^https:\/\//){
+    die "Missing valid url, or repo_id or filename\n"
+        unless defined $repo_id_or_url and defined $filename;
     $url = "https://huggingface.co/$repo_id_or_url/resolve/main/$filename";
 }
 my $b_fn = basename($url);
