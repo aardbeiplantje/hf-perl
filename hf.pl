@@ -97,6 +97,7 @@ sub list_repo_files {
     my ($repo) = @_;
     my @files;
     my $next = "https://huggingface.co/api/models/$repo/tree/main?recursive=true";
+    print "[listing] fetching file list of $repo\n";
     while (defined $next) {
         my ($hdr_fh, $hdr_file) = tempfile(UNLINK => 1);
         close $hdr_fh;
@@ -164,6 +165,7 @@ sub download_file {
 
     my $cdn_url;
     # Header check to get CDN URL
+    print "[headers] requesting $url\n";
     {
         my ($ok, $headers, $e_c, $e_s) = capture_cmd('curl', '-qsSI', @curl_opts, $url);
         die "curl headers check failed with exit=$e_c,signal=$e_s\n" unless $ok;
@@ -173,6 +175,9 @@ sub download_file {
         ($cdn_url) = ($headers =~ /^Location:\s*(https?:\/\/[^\r\n]+)/im);
         # Small files are served directly without a redirect to the CDN
         $cdn_url = $url unless length($cdn_url//"");
+        print "[headers] " . ($cdn_url eq $url
+            ? "no redirect, downloading from the resolve URL\n"
+            : "redirected to a CDN location\n");
     }
 
     # Validate against CDN URL to get the expected size
@@ -193,7 +198,7 @@ sub download_file {
             }
         }
     }
-    print "Size: " . ($cdn_size // 'unknown') . "\n";
+    print "[size] remote size: " . ($cdn_size // 'unknown') . " bytes\n";
     die "Remote size unknown for $url, cannot download or resume safely\n"
         unless defined $cdn_size;
 
@@ -205,8 +210,12 @@ sub download_file {
         unlink $dest_path;
         $have = 0;
     }
-    if ($have > 0) {
-        print "Resuming $b_fn from byte $have of $cdn_size\n";
+    if ($have == $cdn_size) {
+        print "[range] local file already has the expected size, nothing to download\n";
+    } elsif ($have > 0) {
+        print "[range] local partial file has $have of $cdn_size bytes, requesting bytes=$have-\n";
+    } else {
+        print "[range] no local file, requesting the whole file\n";
     }
 
     # Download loop with retry and partial transfer detection
@@ -226,7 +235,7 @@ sub download_file {
     );
     print "Downloading $b_fn from $label to '$dest_path'\n";
     while (current_size($dest_path) < $cdn_size and $attempts_left > 0){
-        print "Downloading (attempt left $attempts_left)\n";
+        print "[download] attempt, retries left: $attempts_left\n";
         my $r = system(@cmd);
         if($r == -1){
             die "problem running curl: $!\n";
@@ -269,7 +278,12 @@ sub download_file {
     my $final_size = current_size($dest_path);
     unlink $hdr_log if -f $hdr_log;
     if ($final_size == $cdn_size) {
-        my $check = verify_file($dest_path, $expect);
+        if ($expect) {
+        print "[checksum] computing " . ($expect->{sha256} ? "SHA-256" : "git SHA-1")
+            . " of $dest_path\n";
+    }
+    my $check = verify_file($dest_path, $expect);
+    print "[checksum] " . (defined $check ? ($check ? "match" : "MISMATCH") : "skipped, no published checksum") . "\n";
         if (defined $check and !$check) {
             # Right size but wrong content: a bad file. Remove it and download once more.
             print "Checksum mismatch for $dest_path (expected "
