@@ -7,6 +7,12 @@ use Cwd;
 use JSON::PP;
 use File::Temp qw(tempfile);
 use Digest::SHA;
+use POSIX qw(strftime);
+
+# Timestamp prefix for log lines: "YYYY-MM-DD HH:MM:SS "
+sub ts {
+    return strftime("%Y-%m-%d %H:%M:%S ", localtime);
+}
 
 # Ensure required parameters are provided
 die "Usage: $0 <repo_id|url> [filename|glob] [target_dir]\n"
@@ -97,7 +103,7 @@ sub list_repo_files {
     my ($repo) = @_;
     my @files;
     my $next = "https://huggingface.co/api/models/$repo/tree/main?recursive=true";
-    print "[listing] fetching file list of $repo\n";
+    print ts() . "[listing] fetching file list of $repo\n";
     while (defined $next) {
         my ($hdr_fh, $hdr_file) = tempfile(UNLINK => 1);
         close $hdr_fh;
@@ -138,24 +144,23 @@ sub current_size {
 
 # Check a complete file against the checksum the Hub publishes for it.
 # Returns undef if no checksum is known, 0 on mismatch, or a description on success.
-# Feed a file into a digest in chunks, showing progress on a terminal
+# Feed a file into a digest in chunks, logging progress every 10%
 sub digest_file {
     my ($digest, $path, $label) = @_;
     my $total = -s $path // 0;
     open(my $fh, '<:raw', $path) or die "Failed to read $path: $!\n";
-    my $tty = -t STDOUT;
-    my ($done, $last_pct, $buf) = (0, -1, '');
+    my ($done, $next_mark, $buf) = (0, 10, '');
     while (my $n = read($fh, $buf, 8 * 1024 * 1024)) {
         $digest->add($buf);
         $done += $n;
         my $pct = $total ? int($done * 100 / $total) : 100;
-        if ($tty and $pct != $last_pct) {
-            $last_pct = $pct;
-            printf "\r[checksum] %s %3d%%", $label, $pct;
+        while ($pct >= $next_mark and $next_mark <= 100) {
+            print ts() . "[checksum] $label $next_mark%\n";
+            $next_mark += 10;
         }
     }
     close($fh);
-    print $tty ? "\r[checksum] $label 100%\n" : "";
+    print ts() . "[checksum] $label 100%\n" if $next_mark <= 100;
     return $digest;
 }
 
@@ -188,7 +193,7 @@ sub download_file {
 
     my $cdn_url;
     # Header check to get CDN URL
-    print "[headers] requesting $url\n";
+    print ts() . "[headers] requesting $url\n";
     {
         my ($ok, $headers, $e_c, $e_s) = capture_cmd('curl', '-qsSI', @curl_opts, $url);
         die "curl headers check failed with exit=$e_c,signal=$e_s\n" unless $ok;
@@ -198,7 +203,7 @@ sub download_file {
         ($cdn_url) = ($headers =~ /^Location:\s*(https?:\/\/[^\r\n]+)/im);
         # Small files are served directly without a redirect to the CDN
         $cdn_url = $url unless length($cdn_url//"");
-        print "[headers] " . ($cdn_url eq $url
+        print ts() . "[headers] " . ($cdn_url eq $url
             ? "no redirect, downloading from the resolve URL\n"
             : "redirected to a CDN location\n");
     }
@@ -208,7 +213,7 @@ sub download_file {
     {
         my ($ok, $response_headers) = capture_cmd('curl', '-qsSLI', @curl_opts, $url);
         if(!$ok){
-            print "Warning: could not validate CDN response for size check\n";
+            print ts() . "Warning: could not validate CDN response for size check\n";
         } else {
             chomp($response_headers);
             while ($response_headers =~ /^(\S+):\s+(.+)$/gm) {
@@ -221,7 +226,7 @@ sub download_file {
             }
         }
     }
-    print "[size] remote size: " . ($cdn_size // 'unknown') . " bytes\n";
+    print ts() . "[size] remote size: " . ($cdn_size // 'unknown') . " bytes\n";
     die "Remote size unknown for $url, cannot download or resume safely\n"
         unless defined $cdn_size;
 
@@ -229,16 +234,16 @@ sub download_file {
     # A smaller file is a partial download and is resumed.
     my $have = current_size($dest_path);
     if ($have > $cdn_size) {
-        print "$dest_path is $have bytes, expected $cdn_size; removing it\n";
+        print ts() . "$dest_path is $have bytes, expected $cdn_size; removing it\n";
         unlink $dest_path;
         $have = 0;
     }
     if ($have == $cdn_size) {
-        print "[range] local file already has the expected size, nothing to download\n";
+        print ts() . "[range] local file already has the expected size, nothing to download\n";
     } elsif ($have > 0) {
-        print "[range] local partial file has $have of $cdn_size bytes, requesting bytes=$have-\n";
+        print ts() . "[range] local partial file has $have of $cdn_size bytes, requesting bytes=$have-\n";
     } else {
-        print "[range] no local file, requesting the whole file\n";
+        print ts() . "[range] no local file, requesting the whole file\n";
     }
 
     # Download loop with retry and partial transfer detection
@@ -256,9 +261,9 @@ sub download_file {
         '-o', $dest_path,
         $cdn_url,
     );
-    print "[download] $b_fn from $label to '$dest_path'\n";
+    print ts() . "[download] $b_fn from $label to '$dest_path'\n";
     while (current_size($dest_path) < $cdn_size and $attempts_left > 0){
-        print "[download] attempt, retries left: $attempts_left\n";
+        print ts() . "[download] attempt, retries left: $attempts_left\n";
         my $r = system(@cmd);
         if($r == -1){
             die "problem running curl: $!\n";
@@ -268,7 +273,7 @@ sub download_file {
         if($r != 0){
             if($e_s == 2) {
                 # Ctrl-C pressed, keep the partial file for a later resume
-                print "\n[download] interrupted by user.\n";
+                print ts() . "\n[download] interrupted by user.\n";
                 $interrupted = 1;
                 last;
             }
@@ -288,13 +293,13 @@ sub download_file {
         # successful; in both cases keep the partial file and retry if progressing.
         my $file_size = current_size($dest_path);
         if($file_size > $prev_size){
-            print "[download] progress detected ($prev_size -> $file_size bytes), resetting retry counter\n";
+            print ts() . "[download] progress detected ($prev_size -> $file_size bytes), resetting retry counter\n";
             $attempts_left = $max_attempts;
         } else {
             $attempts_left--;
         }
         $prev_size = $file_size;
-        print "[download] retrying ($attempts_left attempts remaining)...\n"
+        print ts() . "[download] retrying ($attempts_left attempts remaining)...\n"
             if $attempts_left > 0 and $file_size < $cdn_size;
     }
 
@@ -302,22 +307,22 @@ sub download_file {
     unlink $hdr_log if -f $hdr_log;
     if ($final_size == $cdn_size) {
         if ($expect) {
-        print "[checksum] computing " . ($expect->{sha256} ? "SHA-256" : "git SHA-1")
+        print ts() . "[checksum] computing " . ($expect->{sha256} ? "SHA-256" : "git SHA-1")
             . " of $dest_path\n";
     }
     my $check = verify_file($dest_path, $expect);
-    print "[checksum] " . (defined $check ? ($check ? "match" : "MISMATCH") : "skipped, no published checksum") . "\n";
+    print ts() . "[checksum] " . (defined $check ? ($check ? "match" : "MISMATCH") : "skipped, no published checksum") . "\n";
         if (defined $check and !$check) {
             # Right size but wrong content: a bad file. Remove it and download once more.
-            print "Checksum mismatch for $dest_path (expected "
+            print ts() . "Checksum mismatch for $dest_path (expected "
                 . ($expect->{sha256} // $expect->{git_oid}) . "), removing the bad file\n";
             unlink $dest_path;
             die "Checksum still mismatches after re-download: $dest_path\n" if $is_retry;
             return download_file($label, $base_url, $target_dir, $expect, 1);
         }
-        print "[download] finished $dest_path" . (defined $check ? " ($check)" : " (no checksum available)") . "\n";
+        print ts() . "[download] finished $dest_path" . (defined $check ? " ($check)" : " (no checksum available)") . "\n";
     } elsif ($interrupted) {
-        print "[download] partial kept at $dest_path ($final_size of $cdn_size bytes), rerun to resume\n";
+        print ts() . "[download] partial kept at $dest_path ($final_size of $cdn_size bytes), rerun to resume\n";
         exit 130;
     } else {
         die "Download incomplete: $final_size of $cdn_size bytes in $dest_path, partial file kept; rerun to resume\n";
@@ -351,8 +356,8 @@ if (!$is_url and $filename =~ /[*?\[]/) {
         die "Matches share the file name '$leaf'; refusing to overwrite\n" if $seen{$leaf}++;
     }
 
-    print "[listing] matched " . scalar(@matches) . " file(s) for '$filename' in $repo_id_or_url:\n";
-    print "  $_->{path}\n" for @matches;
+    print ts() . "[listing] matched " . scalar(@matches) . " file(s) for '$filename' in $repo_id_or_url:\n";
+    print ts() . "  $_->{path}\n" for @matches;
     for my $rec (@matches) {
         download_file(
             $repo_id_or_url,
@@ -371,7 +376,7 @@ if (!$is_url and $filename =~ /[*?\[]/) {
     unless ($is_url) {
         my @all = eval { list_repo_files($repo_id_or_url) };
         if ($@) {
-            print "Warning: could not fetch checksums, download will not be verified: $@";
+            print ts() . "Warning: could not fetch checksums, download will not be verified: $@";
         } else {
             ($info) = grep { $_->{path} eq $filename } @all;
         }
