@@ -13,7 +13,10 @@ Examples:
 ```bash
 ./hf.pl gpt2 gpt2.bin ./models
 ./hf.pl https://huggingface.co/gpt2/blob/main/gpt2.bin
+./hf.pl Qwen/Qwen3-8B 'model-*.safetensors' ./models
 ```
+
+A filename containing `*`, `?` or `[...]` is matched against the repo's files and every match is downloaded. Quote it so the shell does not expand it.
 
 Set `HF_TOKEN` environment variable for authenticated downloads.
 
