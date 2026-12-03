@@ -256,7 +256,7 @@ sub download_file {
         '-o', $dest_path,
         $cdn_url,
     );
-    print "Downloading $b_fn from $label to '$dest_path'\n";
+    print "[download] $b_fn from $label to '$dest_path'\n";
     while (current_size($dest_path) < $cdn_size and $attempts_left > 0){
         print "[download] attempt, retries left: $attempts_left\n";
         my $r = system(@cmd);
@@ -268,7 +268,7 @@ sub download_file {
         if($r != 0){
             if($e_s == 2) {
                 # Ctrl-C pressed, keep the partial file for a later resume
-                print "\nDownload interrupted by user.\n";
+                print "\n[download] interrupted by user.\n";
                 $interrupted = 1;
                 last;
             }
@@ -288,13 +288,13 @@ sub download_file {
         # successful; in both cases keep the partial file and retry if progressing.
         my $file_size = current_size($dest_path);
         if($file_size > $prev_size){
-            print "Download progress detected ($prev_size -> $file_size bytes), resetting retry counter\n";
+            print "[download] progress detected ($prev_size -> $file_size bytes), resetting retry counter\n";
             $attempts_left = $max_attempts;
         } else {
             $attempts_left--;
         }
         $prev_size = $file_size;
-        print "Retrying download ($attempts_left attempts remaining)...\n"
+        print "[download] retrying ($attempts_left attempts remaining)...\n"
             if $attempts_left > 0 and $file_size < $cdn_size;
     }
 
@@ -315,9 +315,9 @@ sub download_file {
             die "Checksum still mismatches after re-download: $dest_path\n" if $is_retry;
             return download_file($label, $base_url, $target_dir, $expect, 1);
         }
-        print "Download finished $dest_path" . (defined $check ? " ($check)" : " (no checksum available)") . "\n";
+        print "[download] finished $dest_path" . (defined $check ? " ($check)" : " (no checksum available)") . "\n";
     } elsif ($interrupted) {
-        print "Partial download kept at $dest_path ($final_size of $cdn_size bytes), rerun to resume\n";
+        print "[download] partial kept at $dest_path ($final_size of $cdn_size bytes), rerun to resume\n";
         exit 130;
     } else {
         die "Download incomplete: $final_size of $cdn_size bytes in $dest_path, partial file kept; rerun to resume\n";
@@ -351,7 +351,7 @@ if (!$is_url and $filename =~ /[*?\[]/) {
         die "Matches share the file name '$leaf'; refusing to overwrite\n" if $seen{$leaf}++;
     }
 
-    print "Matched " . scalar(@matches) . " file(s) for '$filename' in $repo_id_or_url:\n";
+    print "[listing] matched " . scalar(@matches) . " file(s) for '$filename' in $repo_id_or_url:\n";
     print "  $_->{path}\n" for @matches;
     for my $rec (@matches) {
         download_file(
