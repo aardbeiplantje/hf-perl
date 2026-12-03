@@ -16,3 +16,7 @@ Examples:
 ```
 
 Set `HF_TOKEN` environment variable for authenticated downloads.
+
+### Resume
+
+Interrupted downloads are kept as `<file>` and resumed on the next run with an HTTP range request. A partial file is only resumed when its ETag (stored in `<file>.etag`) matches the remote object; otherwise it is discarded and downloaded from scratch. If the server does not support range requests, the download restarts from scratch.

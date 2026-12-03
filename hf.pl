@@ -44,8 +44,11 @@ my @curl_opts = (
     "-H", "'Transfer-Encoding: chunked'",
 );
 my $dest_path = "$target_dir/$b_fn";
+# Sidecar recording the ETag of the object being downloaded, so a partial
+# file is only resumed when it still matches the remote object.
+my $etag_path = "$dest_path.etag";
 
-# Header check to get CDN URL, ETag and size  
+# Header check to get CDN URL, ETag and size
 {
     my @head_cmd = (
         'curl',
@@ -63,12 +66,12 @@ my $dest_path = "$target_dir/$b_fn";
     }
     chomp($headers);
 
-    # Extract Location (CDN URL)  
+    # Extract Location (CDN URL)
     ($cdn_url) = ($headers =~ /^Location:\s*(https?:\/\/[^\r\n]+)/im);
     die "No CDN url when checking $url\n" unless length($cdn_url//"");
 }
 
-# Validate against CDN URL to ensure consistency  
+# Validate against CDN URL to ensure consistency
 my $cdn_etag;
 my $cdn_size;
 {
@@ -90,14 +93,66 @@ my $cdn_size;
         }
     }
 }
-$cdn_etag =~ s/"//g;
-print "Etag: $cdn_etag, size: $cdn_size\n";
+$cdn_etag =~ s/"//g if defined $cdn_etag;
+print "Etag: " . ($cdn_etag // 'unknown') . ", size: " . ($cdn_size // 'unknown') . "\n";
+die "Remote size unknown for $url, cannot download or resume safely\n"
+    unless defined $cdn_size;
+
+# Helpers for resume bookkeeping
+sub current_size {
+    return ((-s $dest_path) // 0);
+}
+
+sub read_file_str {
+    my ($path) = @_;
+    open my $fh, '<', $path or return undef;
+    local $/;
+    my $content = <$fh>;
+    close $fh;
+    return $content;
+}
+
+sub write_file_str {
+    my ($path, $content) = @_;
+    open my $fh, '>', $path or die "Failed to write $path: $!\n";
+    print $fh $content;
+    close $fh or die "Failed to write $path: $!\n";
+}
+
+sub discard_partial {
+    my ($reason) = @_;
+    print "$reason; discarding partial download and starting over\n";
+    unlink $dest_path, $etag_path;
+}
+
+# Decide whether an existing partial file can be resumed
+my $have = current_size();
+if ($have > 0) {
+    my $saved_etag = read_file_str($etag_path);
+    chomp $saved_etag if defined $saved_etag;
+    if (!defined $cdn_etag or !defined $saved_etag or $saved_etag ne $cdn_etag) {
+        discard_partial("Partial file does not match remote ETag");
+        $have = 0;
+    } elsif ($have > $cdn_size) {
+        discard_partial("Partial file is larger than expected size $cdn_size");
+        $have = 0;
+    } else {
+        print "Resuming $b_fn from byte $have of $cdn_size\n";
+    }
+}
+if ($have == 0) {
+    unlink $etag_path;
+}
+if (defined $cdn_etag) {
+    write_file_str($etag_path, "$cdn_etag\n");
+}
 
 # Download loop with retry and partial transfer detection
 my $hdr_log       = "$dest_path.hdr.tmp";
 my $max_attempts  = 5;
 my $attempts_left = $max_attempts;
-my $prev_size     = 0;
+my $prev_size     = $have;
+my $interrupted   = 0;
 my @cmd = (
     'curl',
     '-qS',
@@ -109,43 +164,57 @@ my @cmd = (
     $cdn_url,
 );
 print "Downloading $b_fn from $repo_id_or_url to '$dest_path'\n";
-while ($attempts_left > 0){
-    last if ((-s $dest_path)//0) == $cdn_size;
+while (current_size() < $cdn_size and $attempts_left > 0){
     print "Downloading (attempt left $attempts_left)\n";
     my $r = system(@cmd);
     if($r == -1){
         die "problem running curl: $!\n";
-    } elsif($r != 0){
-        my $e_c = $? >> 8;
-        my $e_s = $? & 127;
-        # Check if we should retry based on error type and file state  
-        if($e_s == 2) {
-            # Ctrl-C pressed, exit cleanly
-            print "\nDownload interrupted by user.\n";
-            last;
-        } elsif(-f $dest_path and -s $dest_path == $cdn_size and $e_c == 0){
-            print "Download finished $dest_path\n";
-            last;
-        } elsif(-f $dest_path and $e_c != 23){
-            # Non-fatal error or transient issue with partial download
-            my $file_size = -s $dest_path;
-            # Reset attempts if file grew (progress is being made)
-            if($file_size > $prev_size){
-                print "Download progress detected ($prev_size -> $file_size bytes), resetting retry counter\n";
-                $attempts_left = $max_attempts;
-            } else {
-                $attempts_left--;
-            }
-            $prev_size = $file_size;
-            print "Retrying download ($attempts_left attempts remaining)...\n";
-            next unless $attempts_left > 0;
-        } elsif($e_c == 23){
-            # Server error (4xx/5xx), not worth retrying without changes
-            die "curl failed with server error exit=$e_c,signal=$e_s\n";
-        } else {
-            die "curl failed with exit=$e_c,signal=$e_s\n";
-        }
     }
+    my $e_c = $? >> 8;
+    my $e_s = $? & 127;
+    if($r != 0){
+        if($e_s == 2) {
+            # Ctrl-C pressed, keep the partial file for a later resume
+            print "\nDownload interrupted by user.\n";
+            $interrupted = 1;
+            last;
+        }
+        die "curl failed with exit=$e_c,signal=$e_s and no data written\n"
+            unless -f $dest_path;
+        if($e_c == 33) {
+            # Server ignored the range request, a resume is impossible
+            discard_partial("Server does not support resuming");
+            $prev_size = 0;
+            $attempts_left--;
+            next;
+        }
+        die "curl failed with server error exit=$e_c,signal=$e_s\n"
+            if $e_c == 23;
+    }
+
+    # Either a transient failure or a short transfer that curl reported as
+    # successful; in both cases keep the partial file and retry if progressing.
+    my $file_size = current_size();
+    if($file_size > $prev_size){
+        print "Download progress detected ($prev_size -> $file_size bytes), resetting retry counter\n";
+        $attempts_left = $max_attempts;
+    } else {
+        $attempts_left--;
+    }
+    $prev_size = $file_size;
+    print "Retrying download ($attempts_left attempts remaining)...\n"
+        if $attempts_left > 0 and $file_size < $cdn_size;
+}
+
+my $final_size = current_size();
+if ($final_size == $cdn_size) {
+    unlink $etag_path;
+    print "Download finished $dest_path\n";
+} elsif ($interrupted) {
+    print "Partial download kept at $dest_path ($final_size of $cdn_size bytes), rerun to resume\n";
+    exit 130;
+} else {
+    die "Download incomplete: $final_size of $cdn_size bytes in $dest_path, partial file kept; rerun to resume\n";
 }
 
 END {
