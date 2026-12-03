@@ -138,18 +138,41 @@ sub current_size {
 
 # Check a complete file against the checksum the Hub publishes for it.
 # Returns undef if no checksum is known, 0 on mismatch, or a description on success.
+# Feed a file into a digest in chunks, showing progress on a terminal
+sub digest_file {
+    my ($digest, $path, $label) = @_;
+    my $total = -s $path // 0;
+    open(my $fh, '<:raw', $path) or die "Failed to read $path: $!\n";
+    my $tty = -t STDOUT;
+    my ($done, $last_pct, $buf) = (0, -1, '');
+    while (my $n = read($fh, $buf, 8 * 1024 * 1024)) {
+        $digest->add($buf);
+        $done += $n;
+        my $pct = $total ? int($done * 100 / $total) : 100;
+        if ($tty and $pct != $last_pct) {
+            $last_pct = $pct;
+            printf "\r[checksum] %s %3d%%", $label, $pct;
+        }
+    }
+    close($fh);
+    print $tty ? "\r[checksum] $label 100%\n" : "";
+    return $digest;
+}
+
+# Check a complete file against the checksum the Hub publishes for it.
+# Returns undef if no checksum is known, 0 on mismatch, or a description on success.
 sub verify_file {
     my ($path, $info) = @_;
     return undef unless $info and (defined $info->{sha256} or defined $info->{git_oid});
     if (defined $info->{sha256}) {
-        my $got = Digest::SHA->new(256)->addfile($path, 'b')->hexdigest;
+        my $got = digest_file(Digest::SHA->new(256), $path, 'SHA-256')->hexdigest;
         return $got eq lc $info->{sha256} ? "sha256 ok" : 0;
     }
-    my $size = -s $path;
+    # git blob hash: the header "blob <size>\0" is hashed before the content
     my $d = Digest::SHA->new(1);
-    $d->add("blob $size\0");
-    $d->addfile($path, 'b');
-    return $d->hexdigest eq lc $info->{git_oid} ? "git sha1 ok" : 0;
+    $d->add("blob " . (-s $path) . "\0");
+    my $got = digest_file($d, $path, 'git SHA-1')->hexdigest;
+    return $got eq lc $info->{git_oid} ? "git sha1 ok" : 0;
 }
 
 # Download one file (resolve URL $base_url) into $target_dir, resuming an
