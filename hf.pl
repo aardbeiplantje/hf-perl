@@ -133,12 +133,6 @@ sub write_file_str {
     close $fh or die "Failed to write $path: $!\n";
 }
 
-sub discard_partial {
-    my ($dest_path, $etag_path, $reason) = @_;
-    print "$reason; discarding partial download and starting over\n";
-    unlink $dest_path, $etag_path;
-}
-
 # Download one file (resolve URL $base_url) into $target_dir, resuming if possible
 sub download_file {
     my ($label, $base_url, $target_dir) = @_;
@@ -189,22 +183,26 @@ sub download_file {
     die "Remote size unknown for $url, cannot download or resume safely\n"
         unless defined $cdn_size;
 
-    # Decide whether an existing partial file can be resumed
+    # Resume an existing file. Nothing on disk is ever deleted here: a file
+    # that conflicts with the remote one is an error for the user to resolve.
     my $have = current_size($dest_path);
     if ($have > 0) {
         my $saved_etag = read_file_str($etag_path);
         chomp $saved_etag if defined $saved_etag;
-        if (!defined $cdn_etag or !defined $saved_etag or $saved_etag ne $cdn_etag) {
-            discard_partial($dest_path, $etag_path, "Partial file does not match remote ETag");
-            $have = 0;
-        } elsif ($have > $cdn_size) {
-            discard_partial($dest_path, $etag_path, "Partial file is larger than expected size $cdn_size");
-            $have = 0;
-        } else {
-            print "Resuming $b_fn from byte $have of $cdn_size\n";
+        if (defined $saved_etag and (!defined $cdn_etag or $saved_etag ne $cdn_etag)) {
+            die "Refusing to resume $dest_path: it was recorded from ETag $saved_etag but the remote ETag is "
+                . ($cdn_etag // 'unknown') . ".\nMove the file and its .etag aside to download again.\n";
         }
-    }
-    if ($have == 0) {
+        if ($have > $cdn_size) {
+            die "Refusing to resume $dest_path: it is $have bytes, larger than the expected $cdn_size.\n"
+                . "Move it aside to download again.\n";
+        }
+        if (defined $saved_etag) {
+            print "Resuming $b_fn from byte $have of $cdn_size\n";
+        } else {
+            print "Resuming $b_fn from byte $have of $cdn_size (no ETag record, assuming it is this file)\n";
+        }
+    } else {
         unlink $etag_path;
     }
     if (defined $cdn_etag) {
@@ -245,11 +243,10 @@ sub download_file {
             die "curl failed with exit=$e_c,signal=$e_s and no data written\n"
                 unless -f $dest_path;
             if($e_c == 33) {
-                # Server ignored the range request, a resume is impossible
-                discard_partial($dest_path, $etag_path, "Server does not support resuming");
-                $prev_size = 0;
-                $attempts_left--;
-                next;
+                # Server ignored the range request, so the partial cannot be resumed.
+                # Keep it: the user decides whether to move it aside.
+                die "Server does not support resuming $dest_path; the partial file was kept. "
+                    . "Move it aside to download again.\n";
             }
             die "curl failed with server error exit=$e_c,signal=$e_s\n"
                 if $e_c == 23;
