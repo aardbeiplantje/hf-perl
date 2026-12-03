@@ -37,3 +37,7 @@ sed -i 's/[[:space:]]*$//' lib/Minijinja.xs
 ### AGENTS.md
 
 Never auto update, only when requested.
+
+## Git
+
+Do not work on a feature branch unless explicitly asked. Commit directly to `main`.
