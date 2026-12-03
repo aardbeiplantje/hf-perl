@@ -26,7 +26,7 @@ Interrupted downloads are kept and resumed on the next run with an HTTP range re
 
 ### Proxy
 
-The script runs `curl` for every request, so it uses curl's standard proxy environment variables: `HTTPS_PROXY` (or `HTTP_PROXY`) and `NO_PROXY`. There is no proxy option in the script itself.
+The script runs `curl` for every request, so it uses curl's standard proxy environment variables: `HTTPS_PROXY` (or `HTTP_PROXY`) and `NO_PROXY`. There is no proxy option in the script itself. At startup the script logs the proxy it will use, with any credentials masked.
 
 ```bash
 HTTPS_PROXY=http://proxy.example.com:3128 ./hf.pl gpt2 config.json

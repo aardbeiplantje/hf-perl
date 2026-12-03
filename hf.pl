@@ -14,6 +14,26 @@ sub ts {
     return strftime("%Y-%m-%d %H:%M:%S ", localtime);
 }
 
+# Log which proxy curl will use for HTTPS requests, read from the same
+# environment variables curl reads. Credentials in the URL are masked.
+sub log_proxy {
+    my ($name, $proxy);
+    for my $var (qw(https_proxy HTTPS_PROXY all_proxy ALL_PROXY)) {
+        if (defined $ENV{$var} and length $ENV{$var}) {
+            ($name, $proxy) = ($var, $ENV{$var});
+            last;
+        }
+    }
+    if (defined $proxy) {
+        $proxy =~ s{(://)[^/@]*@}{$1***@};
+        print ts() . "[proxy] requests will be proxied via $proxy (from \$$name)\n";
+    } else {
+        print ts() . "[proxy] no proxy set, connecting directly\n";
+    }
+    my $no = $ENV{no_proxy} // $ENV{NO_PROXY};
+    print ts() . "[proxy] no_proxy: $no\n" if defined $no and length $no;
+}
+
 # Ensure required parameters are provided
 die "Usage: $0 <repo_id|url> [filename|glob] [target_dir]\n"
     unless @ARGV >= 1;
@@ -336,6 +356,8 @@ unless ($is_url) {
     die "Missing valid url, or repo_id or filename\n"
         unless defined $repo_id_or_url and defined $filename;
 }
+
+log_proxy();
 
 # Ensure the target directory exists
 unless(-d $target_dir){
