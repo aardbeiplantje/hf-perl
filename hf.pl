@@ -6,6 +6,7 @@ use File::Path qw(make_path);
 use Cwd;
 use JSON::PP;
 use File::Temp qw(tempfile);
+use Digest::SHA;
 
 # Ensure required parameters are provided
 die "Usage: $0 <repo_id|url> [filename|glob] [target_dir]\n"
@@ -81,7 +82,17 @@ sub glob_to_regex {
     return qr/^$re$/;
 }
 
-# List all file paths in a repo's main branch via the HF tree API
+sub read_file_str {
+    my ($path) = @_;
+    open my $fh, '<', $path or return undef;
+    local $/;
+    my $content = <$fh>;
+    close $fh;
+    return $content;
+}
+
+# List all files in a repo's main branch via the HF tree API. Each record
+# carries the checksum the Hub publishes for the file.
 sub list_repo_files {
     my ($repo) = @_;
     my @files;
@@ -101,7 +112,14 @@ sub list_repo_files {
         die "Empty response listing files of $repo\n" unless defined $body;
         my $entries = decode_json($body);
         die "Unexpected response listing files of $repo\n" unless ref $entries eq 'ARRAY';
-        push @files, map { $_->{path} } grep { ($_->{type} // '') eq 'file' } @$entries;
+        push @files, map {
+            +{
+                path    => $_->{path},
+                size    => $_->{size},
+                sha256  => ($_->{lfs} // {})->{oid},   # LFS files: SHA-256 of content
+                git_oid => $_->{oid},                  # others: git blob SHA-1
+            }
+        } grep { ($_->{type} // '') eq 'file' } @$entries;
 
         # Headers of every followed redirect are in the file; use the last block
         my $hdr_text = read_file_str($hdr_file) // '';
@@ -117,31 +135,30 @@ sub current_size {
     return ((-s $path) // 0);
 }
 
-sub read_file_str {
-    my ($path) = @_;
-    open my $fh, '<', $path or return undef;
-    local $/;
-    my $content = <$fh>;
-    close $fh;
-    return $content;
+# Check a complete file against the checksum the Hub publishes for it.
+# Returns undef if no checksum is known, 0 on mismatch, or a description on success.
+sub verify_file {
+    my ($path, $info) = @_;
+    return undef unless $info and (defined $info->{sha256} or defined $info->{git_oid});
+    if (defined $info->{sha256}) {
+        my $got = Digest::SHA->new(256)->addfile($path, 'b')->hexdigest;
+        return $got eq lc $info->{sha256} ? "sha256 ok" : 0;
+    }
+    my $size = -s $path;
+    my $d = Digest::SHA->new(1);
+    $d->add("blob $size\0");
+    $d->addfile($path, 'b');
+    return $d->hexdigest eq lc $info->{git_oid} ? "git sha1 ok" : 0;
 }
 
-sub write_file_str {
-    my ($path, $content) = @_;
-    open my $fh, '>', $path or die "Failed to write $path: $!\n";
-    print $fh $content;
-    close $fh or die "Failed to write $path: $!\n";
-}
-
-# Download one file (resolve URL $base_url) into $target_dir, resuming if possible
+# Download one file (resolve URL $base_url) into $target_dir, resuming an
+# existing partial file. $expect is the Hub's checksum record (or undef).
+# Nothing on disk is deleted here.
 sub download_file {
-    my ($label, $base_url, $target_dir) = @_;
+    my ($label, $base_url, $target_dir, $expect) = @_;
     my $url       = "$base_url?download=true";
     my $b_fn      = basename($base_url);
     my $dest_path = "$target_dir/$b_fn";
-    # Sidecar recording the ETag of the object being downloaded, so a partial
-    # file is only resumed when it still matches the remote object.
-    my $etag_path = "$dest_path.etag";
     my $hdr_log   = "$dest_path.hdr.tmp";
     push @TMP_FILES, $hdr_log;
 
@@ -158,13 +175,12 @@ sub download_file {
         $cdn_url = $url unless length($cdn_url//"");
     }
 
-    # Validate against CDN URL to ensure consistency
-    my $cdn_etag;
+    # Validate against CDN URL to get the expected size
     my $cdn_size;
     {
         my ($ok, $response_headers) = capture_cmd('curl', '-qsSLI', @curl_opts, $url);
         if(!$ok){
-            print "Warning: could not validate CDN response for ETag/size check\n";
+            print "Warning: could not validate CDN response for size check\n";
         } else {
             chomp($response_headers);
             while ($response_headers =~ /^(\S+):\s+(.+)$/gm) {
@@ -173,40 +189,23 @@ sub download_file {
                 chop($value);
                 # always pick the last one, we use -L to curl to follow, and the last
                 # one is the cdn real download link
-                $cdn_etag = $value if $name eq 'etag';
                 $cdn_size = $value if $name eq 'content-length';
             }
         }
     }
-    $cdn_etag =~ s/"//g if defined $cdn_etag;
-    print "Etag: " . ($cdn_etag // 'unknown') . ", size: " . ($cdn_size // 'unknown') . "\n";
+    print "Size: " . ($cdn_size // 'unknown') . "\n";
     die "Remote size unknown for $url, cannot download or resume safely\n"
         unless defined $cdn_size;
 
-    # Resume an existing file. Nothing on disk is ever deleted here: a file
-    # that conflicts with the remote one is an error for the user to resolve.
+    # Resume an existing partial file. Never delete it: one that is larger
+    # than the remote file is an error for the user to resolve.
     my $have = current_size($dest_path);
-    if ($have > 0) {
-        my $saved_etag = read_file_str($etag_path);
-        chomp $saved_etag if defined $saved_etag;
-        if (defined $saved_etag and (!defined $cdn_etag or $saved_etag ne $cdn_etag)) {
-            die "Refusing to resume $dest_path: it was recorded from ETag $saved_etag but the remote ETag is "
-                . ($cdn_etag // 'unknown') . ".\nMove the file and its .etag aside to download again.\n";
-        }
-        if ($have > $cdn_size) {
-            die "Refusing to resume $dest_path: it is $have bytes, larger than the expected $cdn_size.\n"
-                . "Move it aside to download again.\n";
-        }
-        if (defined $saved_etag) {
-            print "Resuming $b_fn from byte $have of $cdn_size\n";
-        } else {
-            print "Resuming $b_fn from byte $have of $cdn_size (no ETag record, assuming it is this file)\n";
-        }
-    } else {
-        unlink $etag_path;
+    if ($have > $cdn_size) {
+        die "Refusing to resume $dest_path: it is $have bytes, larger than the expected $cdn_size.\n"
+            . "Move it aside to download again.\n";
     }
-    if (defined $cdn_etag) {
-        write_file_str($etag_path, "$cdn_etag\n");
+    if ($have > 0) {
+        print "Resuming $b_fn from byte $have of $cdn_size\n";
     }
 
     # Download loop with retry and partial transfer detection
@@ -269,8 +268,13 @@ sub download_file {
     my $final_size = current_size($dest_path);
     unlink $hdr_log if -f $hdr_log;
     if ($final_size == $cdn_size) {
-        unlink $etag_path;
-        print "Download finished $dest_path\n";
+        my $check = verify_file($dest_path, $expect);
+        if (defined $check and !$check) {
+            die "Checksum mismatch for $dest_path (expected "
+                . ($expect->{sha256} // $expect->{git_oid})
+                . "). The file was kept; move it aside and rerun.\n";
+        }
+        print "Download finished $dest_path" . (defined $check ? " ($check)" : " (no checksum available)") . "\n";
     } elsif ($interrupted) {
         print "Partial download kept at $dest_path ($final_size of $cdn_size bytes), rerun to resume\n";
         exit 130;
@@ -296,29 +300,42 @@ unless(-d $target_dir){
 if (!$is_url and $filename =~ /[*?\[]/) {
     # Glob: expand against the repo's file list, then download each match
     my $re = glob_to_regex($filename);
-    my @matches = sort grep { $_ =~ $re } list_repo_files($repo_id_or_url);
+    my @matches = sort { $a->{path} cmp $b->{path} }
+        grep { $_->{path} =~ $re } list_repo_files($repo_id_or_url);
     die "No files in $repo_id_or_url match '$filename'\n" unless @matches;
 
     my %seen;
-    for my $path (@matches) {
-        my $leaf = basename($path);
+    for my $rec (@matches) {
+        my $leaf = basename($rec->{path});
         die "Matches share the file name '$leaf'; refusing to overwrite\n" if $seen{$leaf}++;
     }
 
     print "Matched " . scalar(@matches) . " file(s) for '$filename' in $repo_id_or_url:\n";
-    print "  $_\n" for @matches;
-    for my $path (@matches) {
+    print "  $_->{path}\n" for @matches;
+    for my $rec (@matches) {
         download_file(
             $repo_id_or_url,
-            "https://huggingface.co/$repo_id_or_url/resolve/main/" . uri_path($path),
+            "https://huggingface.co/$repo_id_or_url/resolve/main/" . uri_path($rec->{path}),
             $target_dir,
+            $rec,
         );
     }
 } else {
     my $base_url = $is_url
         ? $repo_id_or_url
         : "https://huggingface.co/$repo_id_or_url/resolve/main/" . uri_path($filename);
-    download_file($repo_id_or_url, $base_url, $target_dir);
+
+    # Look up the Hub's checksum for the file; without it the download is not verified
+    my $info;
+    unless ($is_url) {
+        my @all = eval { list_repo_files($repo_id_or_url) };
+        if ($@) {
+            print "Warning: could not fetch checksums, download will not be verified: $@";
+        } else {
+            ($info) = grep { $_->{path} eq $filename } @all;
+        }
+    }
+    download_file($repo_id_or_url, $base_url, $target_dir, $info);
 }
 
 END {

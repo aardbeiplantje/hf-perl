@@ -22,4 +22,4 @@ Set `HF_TOKEN` environment variable for authenticated downloads.
 
 ### Resume
 
-Interrupted downloads are kept as `<file>` and resumed on the next run with an HTTP range request. A partial file is only resumed when its ETag (stored in `<file>.etag`) matches the remote object; otherwise it is discarded and downloaded from scratch. If the server does not support range requests, the download restarts from scratch.
+Interrupted downloads are kept and resumed on the next run with an HTTP range request. Files are verified against the checksum the Hub publishes (SHA-256 for LFS files, git SHA-1 otherwise) when it is available. A file that fails verification is kept and the run stops; move it aside and rerun. If the server does not support range requests, a partial file is kept and the run stops.
