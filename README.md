@@ -22,4 +22,4 @@ Set `HF_TOKEN` environment variable for authenticated downloads.
 
 ### Resume
 
-Interrupted downloads are kept and resumed on the next run with an HTTP range request. Files are verified against the checksum the Hub publishes (SHA-256 for LFS files, git SHA-1 otherwise) when it is available. A file that fails verification is kept and the run stops; move it aside and rerun. If the server does not support range requests, a partial file is kept and the run stops.
+Interrupted downloads are kept and resumed on the next run with an HTTP range request. Files are verified against the checksum the Hub publishes (SHA-256 for LFS files, git SHA-1 otherwise) when it is available. A file with the wrong size is removed and downloaded again. A file with the right size that fails verification is removed and downloaded once more. If the server does not support range requests, a partial file is kept and the run stops.

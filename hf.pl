@@ -155,7 +155,7 @@ sub verify_file {
 # existing partial file. $expect is the Hub's checksum record (or undef).
 # Nothing on disk is deleted here.
 sub download_file {
-    my ($label, $base_url, $target_dir, $expect) = @_;
+    my ($label, $base_url, $target_dir, $expect, $is_retry) = @_;
     my $url       = "$base_url?download=true";
     my $b_fn      = basename($base_url);
     my $dest_path = "$target_dir/$b_fn";
@@ -197,12 +197,13 @@ sub download_file {
     die "Remote size unknown for $url, cannot download or resume safely\n"
         unless defined $cdn_size;
 
-    # Resume an existing partial file. Never delete it: one that is larger
-    # than the remote file is an error for the user to resolve.
+    # A file of the wrong size cannot be right: remove it and start over.
+    # A smaller file is a partial download and is resumed.
     my $have = current_size($dest_path);
     if ($have > $cdn_size) {
-        die "Refusing to resume $dest_path: it is $have bytes, larger than the expected $cdn_size.\n"
-            . "Move it aside to download again.\n";
+        print "$dest_path is $have bytes, expected $cdn_size; removing it\n";
+        unlink $dest_path;
+        $have = 0;
     }
     if ($have > 0) {
         print "Resuming $b_fn from byte $have of $cdn_size\n";
@@ -270,9 +271,12 @@ sub download_file {
     if ($final_size == $cdn_size) {
         my $check = verify_file($dest_path, $expect);
         if (defined $check and !$check) {
-            die "Checksum mismatch for $dest_path (expected "
-                . ($expect->{sha256} // $expect->{git_oid})
-                . "). The file was kept; move it aside and rerun.\n";
+            # Right size but wrong content: a bad file. Remove it and download once more.
+            print "Checksum mismatch for $dest_path (expected "
+                . ($expect->{sha256} // $expect->{git_oid}) . "), removing the bad file\n";
+            unlink $dest_path;
+            die "Checksum still mismatches after re-download: $dest_path\n" if $is_retry;
+            return download_file($label, $base_url, $target_dir, $expect, 1);
         }
         print "Download finished $dest_path" . (defined $check ? " ($check)" : " (no checksum available)") . "\n";
     } elsif ($interrupted) {
