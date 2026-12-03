@@ -23,3 +23,11 @@ Set `HF_TOKEN` environment variable for authenticated downloads.
 ### Resume
 
 Interrupted downloads are kept and resumed on the next run with an HTTP range request. Files are verified against the checksum the Hub publishes (SHA-256 for LFS files, git SHA-1 otherwise) when it is available. A file with the wrong size is removed and downloaded again. A file with the right size that fails verification is removed and downloaded once more. If the server does not support range requests, a partial file is kept and the run stops.
+
+### Proxy
+
+The script runs `curl` for every request, so it uses curl's standard proxy environment variables: `HTTPS_PROXY` (or `HTTP_PROXY`) and `NO_PROXY`. There is no proxy option in the script itself.
+
+```bash
+HTTPS_PROXY=http://proxy.example.com:3128 ./hf.pl gpt2 config.json
+```
