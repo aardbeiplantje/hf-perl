@@ -273,7 +273,7 @@ sub download_file {
     my $interrupted   = 0;
     my @cmd = (
         'curl',
-        '-qS',
+        '-qSL',
         '--progress-bar',
         "--dump-header", $hdr_log,
         @curl_opts,
