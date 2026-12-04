@@ -201,6 +201,25 @@ sub verify_file {
     return $got eq lc $info->{git_oid} ? "git sha1 ok" : 0;
 }
 
+# Ask the Hub where the file really is. The resolve URL redirects to a signed
+# CDN URL that expires, so call this again whenever a fresh one is needed.
+sub resolve_cdn_url {
+    my ($url) = @_;
+    print ts() . "[headers] requesting $url\n";
+    my ($ok, $headers, $e_c, $e_s) = capture_cmd('curl', '-qsSI', @curl_opts, $url);
+    die "curl headers check failed with exit=$e_c,signal=$e_s\n" unless $ok;
+    chomp($headers);
+
+    # Extract Location (CDN URL)
+    my ($cdn_url) = ($headers =~ /^Location:\s*(https?:\/\/[^\r\n]+)/im);
+    # Small files are served directly without a redirect to the CDN
+    $cdn_url = $url unless length($cdn_url//"");
+    print ts() . "[headers] " . ($cdn_url eq $url
+        ? "no redirect, downloading from the resolve URL\n"
+        : "redirected to a CDN location\n");
+    return $cdn_url;
+}
+
 # Download one file (resolve URL $base_url) into $target_dir, resuming an
 # existing partial file. $expect is the Hub's checksum record (or undef).
 # Nothing on disk is deleted here.
@@ -212,22 +231,7 @@ sub download_file {
     my $hdr_log   = "$dest_path.hdr.tmp";
     push @TMP_FILES, $hdr_log;
 
-    my $cdn_url;
-    # Header check to get CDN URL
-    print ts() . "[headers] requesting $url\n";
-    {
-        my ($ok, $headers, $e_c, $e_s) = capture_cmd('curl', '-qsSI', @curl_opts, $url);
-        die "curl headers check failed with exit=$e_c,signal=$e_s\n" unless $ok;
-        chomp($headers);
-
-        # Extract Location (CDN URL)
-        ($cdn_url) = ($headers =~ /^Location:\s*(https?:\/\/[^\r\n]+)/im);
-        # Small files are served directly without a redirect to the CDN
-        $cdn_url = $url unless length($cdn_url//"");
-        print ts() . "[headers] " . ($cdn_url eq $url
-            ? "no redirect, downloading from the resolve URL\n"
-            : "redirected to a CDN location\n");
-    }
+    my $cdn_url = resolve_cdn_url($url);
 
     # Validate against CDN URL to get the expected size
     my $cdn_size;
@@ -272,19 +276,27 @@ sub download_file {
     my $attempts_left = $max_attempts;
     my $prev_size     = $have;
     my $interrupted   = 0;
-    my @cmd = (
-        'curl',
-        '-qSL',
-        '--progress-bar',
-        "--dump-header", $hdr_log,
-        @curl_opts,
-        '-C', '-',
-        '-o', $dest_path,
-        $cdn_url,
-    );
+    # Rebuilt for every attempt, so a refreshed CDN URL is used
+    my $build_cmd = sub {
+        return (
+            'curl',
+            '-qSL',
+            '--progress-bar',
+            # give up on a stalled connection (under 1 byte/s for 60s) and retry
+            '--speed-limit', '1',
+            '--speed-time', '60',
+            "--dump-header", $hdr_log,
+            @curl_opts,
+            '-C', '-',
+            '-o', $dest_path,
+            $cdn_url,
+        );
+    };
+    my $refresh_url = 0;
     print ts() . "[download] $b_fn from $label to '$dest_path'\n";
     while (current_size($dest_path) < $cdn_size and $attempts_left > 0){
         print ts() . "[download] attempt, retries left: $attempts_left\n";
+        my @cmd = $build_cmd->();
         my $r = system(@cmd);
         if($r == -1){
             die "problem running curl: $!\n";
@@ -298,11 +310,14 @@ sub download_file {
                 $interrupted = 1;
                 last;
             }
-            die "curl failed with exit=$e_c,signal=$e_s and no data written\n"
-                unless -f $dest_path;
             if($e_c == 22) {
-                # --fail: the server answered with an HTTP error, which is not a transfer to resume
-                die "Server returned an HTTP error for $cdn_url; not retrying\n";
+                # --fail: HTTP error from the CDN, usually an expired signed URL.
+                # Get a fresh URL before the next attempt. Counts as a failed attempt.
+                print ts() . "[download] HTTP error from the CDN, will request a fresh download URL\n";
+                $refresh_url = 1;
+            } else {
+                die "curl failed with exit=$e_c,signal=$e_s and no data written\n"
+                    unless -f $dest_path;
             }
             if($e_c == 33) {
                 # Server ignored the range request, so the partial cannot be resumed.
@@ -324,6 +339,10 @@ sub download_file {
             $attempts_left--;
         }
         $prev_size = $file_size;
+        if ($refresh_url and $attempts_left > 0 and $file_size < $cdn_size) {
+            $cdn_url = resolve_cdn_url($url);
+        }
+        $refresh_url = 0;
         print ts() . "[download] retrying ($attempts_left attempts remaining)...\n"
             if $attempts_left > 0 and $file_size < $cdn_size;
     }
