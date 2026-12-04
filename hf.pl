@@ -44,6 +44,7 @@ my $target_dir     = $ARGV[2] // $ENV{MODELS_DIR} // Cwd::cwd();
 
 my $hftoken = $ENV{HF_TOKEN};
 my @curl_opts = (
+    "-f",
     "--http1.1",
     "--connect-timeout",  "10",
     "--keepalive-time",    "5",
@@ -299,6 +300,10 @@ sub download_file {
             }
             die "curl failed with exit=$e_c,signal=$e_s and no data written\n"
                 unless -f $dest_path;
+            if($e_c == 22) {
+                # --fail: the server answered with an HTTP error, which is not a transfer to resume
+                die "Server returned an HTTP error for $cdn_url; not retrying\n";
+            }
             if($e_c == 33) {
                 # Server ignored the range request, so the partial cannot be resumed.
                 # Keep it: the user decides whether to move it aside.
