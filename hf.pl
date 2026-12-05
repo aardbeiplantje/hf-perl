@@ -8,6 +8,8 @@ use JSON::PP;
 use File::Temp qw(tempfile);
 use Digest::SHA;
 use POSIX qw(strftime);
+use Getopt::Long qw(GetOptions);
+use Pod::Usage;
 
 # Timestamp prefix for log lines: "YYYY-MM-DD HH:MM:SS "
 sub ts {
@@ -34,8 +36,12 @@ sub log_proxy {
     print ts() . "[proxy] no_proxy: $no\n" if defined $no and length $no;
 }
 
-# Ensure required parameters are provided
-die "Usage: $0 <repo_id|url> [filename|glob] [target_dir]\n"
+# Options, then required parameters. Usage and the man page come from the POD below.
+my %opt;
+GetOptions(\%opt, 'help|h', 'man') or pod2usage(-exitval => 2, -verbose => 0);
+pod2usage(-exitval => 0, -verbose => 1) if $opt{help};
+pod2usage(-exitval => 0, -verbose => 2) if $opt{man};
+pod2usage(-msg => "Missing repo_id or url", -exitval => 2, -verbose => 0)
     unless @ARGV >= 1;
 
 my $repo_id_or_url = $ARGV[0];
@@ -435,3 +441,166 @@ END {
         unlink $tmp if -f $tmp;
     }
 }
+
+__END__
+
+=head1 NAME
+
+hf.pl - download files from the Hugging Face Hub, with resume and verification
+
+=head1 SYNOPSIS
+
+  hf.pl [options] <repo_id|url> [filename|glob] [target_dir]
+
+  hf.pl gpt2 gpt2.bin ./models
+  hf.pl https://huggingface.co/gpt2/resolve/main/gpt2.bin
+  hf.pl Qwen/Qwen3-8B 'model-*.safetensors' ./models
+
+=head1 DESCRIPTION
+
+B<hf.pl> downloads one file, or every file matching a glob, from a Hugging
+Face model repository. Downloads are resumed from the bytes already on disk,
+retried after transient failures, and checked against the checksum the Hub
+publishes for the file.
+
+The script calls L<curl(1)> for every request, so curl's proxy settings apply.
+
+=head1 OPTIONS
+
+=over 4
+
+=item B<-h>, B<--help>
+
+Print a short usage summary and exit.
+
+=item B<--man>
+
+Print this manual page and exit.
+
+=back
+
+=head1 ARGUMENTS
+
+=over 4
+
+=item B<repo_id|url>
+
+A repository id such as C<gpt2> or C<Qwen/Qwen3-8B>, or a full
+C<https://> URL to a resolve link. A URL is downloaded as given, without a
+filename argument.
+
+=item B<filename|glob>
+
+The file to download, relative to the repository root, such as
+C<config.json> or C<subdir/model.bin>. A name containing C<*>, C<?> or
+C<[...]> is matched against the repository's file list and every match is
+downloaded. Quote it so the shell does not expand it. Required for a repo id.
+
+=item B<target_dir>
+
+Directory to write into. Created if missing. Defaults to C<$MODELS_DIR> when
+set, otherwise the current directory.
+
+=back
+
+=head1 ENVIRONMENT
+
+=over 4
+
+=item B<HF_TOKEN>
+
+Access token for authenticated downloads and higher rate limits.
+
+=item B<MODELS_DIR>
+
+Default target directory when none is given.
+
+=item B<https_proxy>, B<HTTPS_PROXY>, B<all_proxy>, B<ALL_PROXY>
+
+Proxy for requests, in that order of preference. The proxy used is logged at
+startup with any credentials masked.
+
+=item B<no_proxy>, B<NO_PROXY>
+
+Hosts to connect to directly.
+
+=back
+
+=head1 BEHAVIOUR
+
+=over 4
+
+=item *
+
+A file that is interrupted is kept and resumed on the next run with an HTTP
+range request.
+
+=item *
+
+A failed transfer is retried from the bytes already on disk. The run gives up
+after 5 attempts in a row without progress; any progress resets the count.
+
+=item *
+
+A stalled connection (under 1 byte/s for 60 seconds) counts as a failed
+attempt.
+
+=item *
+
+An HTTP error from the CDN, usually an expired signed link, makes the script
+ask the Hub for a fresh link before the next attempt.
+
+=item *
+
+A file larger than the remote size is removed and downloaded again. A file of
+the right size that fails its checksum is removed and downloaded once more.
+
+=item *
+
+If the server does not support range requests, the partial file is kept and
+the run stops. Move the partial file aside to download again.
+
+=back
+
+=head1 EXIT STATUS
+
+=over 4
+
+=item B<0>
+
+Success.
+
+=item B<2>
+
+Bad command line.
+
+=item B<130>
+
+Interrupted with Ctrl-C. The partial file is kept.
+
+=item other
+
+An error was reported on standard error, such as an HTTP error for a missing
+file, or an incomplete download that can be resumed.
+
+=back
+
+=head1 EXAMPLES
+
+Download one file into F<./models>:
+
+  hf.pl gpt2 gpt2.bin ./models
+
+Download all safetensors shards:
+
+  hf.pl Qwen/Qwen3-8B 'model-*.safetensors' ./models
+
+Download through a proxy:
+
+  HTTPS_PROXY=http://proxy.example.com:3128 hf.pl gpt2 config.json
+
+=head1 SEE ALSO
+
+L<curl(1)>
+
+=cut
